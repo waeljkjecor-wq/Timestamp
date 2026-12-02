@@ -42,7 +42,9 @@ data class StampSettings(
     var showAltitude: Boolean = false,
     var showNote: Boolean = true,
     var note: String = "",
-    var use24h: Boolean = true
+    var use24h: Boolean = true,
+    /** true = take the picture with the phone's own camera app (best quality). */
+    var useSystemCamera: Boolean = true
 ) {
     companion object {
         const val POS_TOP_RIGHT = 0
@@ -71,7 +73,8 @@ object Prefs {
             showAltitude = p.getBoolean("showAltitude", d.showAltitude),
             showNote = p.getBoolean("showNote", d.showNote),
             note = p.getString("note", d.note) ?: "",
-            use24h = p.getBoolean("use24h", d.use24h)
+            use24h = p.getBoolean("use24h", d.use24h),
+            useSystemCamera = p.getBoolean("useSystemCamera", d.useSystemCamera)
         )
     }
 
@@ -90,6 +93,7 @@ object Prefs {
             .putBoolean("showNote", s.showNote)
             .putString("note", s.note)
             .putBoolean("use24h", s.use24h)
+            .putBoolean("useSystemCamera", s.useSystemCamera)
             .apply()
     }
 }

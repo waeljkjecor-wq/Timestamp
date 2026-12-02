@@ -64,6 +64,28 @@
                 android:textSize="12sp" />
         </FrameLayout>
 
+        <TextView style="@style/SectionLabel" android:text="طريقة التصوير" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="@drawable/bg_card"
+            android:orientation="horizontal"
+            android:padding="4dp">
+
+            <TextView android:id="@+id/camSystem" style="@style/SegItem" android:text="كاميرا الهاتف" />
+            <TextView android:id="@+id/camApp" style="@style/SegItem" android:text="كاميرا التطبيق" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/camHint"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:lineSpacingExtra="2dp"
+            android:textColor="@color/muted"
+            android:textSize="13sp" />
+
         <TextView style="@style/SectionLabel" android:text="موضع الختم" />
 
         <LinearLayout

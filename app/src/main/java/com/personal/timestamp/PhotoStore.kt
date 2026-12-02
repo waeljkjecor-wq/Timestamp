@@ -18,6 +18,7 @@ import kotlin.math.roundToInt
 /** Saving to / reading from the phone gallery, album "Timestamp". */
 object PhotoStore {
     const val FOLDER = "Pictures/Timestamp"
+    const val JPEG_QUALITY = 97
 
     fun render(base: Bitmap, s: StampSettings, d: StampData, texts: List<CustomText>): Bitmap {
         val out = base.copy(Bitmap.Config.ARGB_8888, true)
@@ -42,7 +43,7 @@ object PhotoStore {
             return null
         }
         try {
-            resolver.openOutputStream(uri)?.use { out.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+            resolver.openOutputStream(uri)?.use { out.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, it) }
             writeExif(ctx, uri, d)
         } finally {
             out.recycle()
@@ -55,7 +56,7 @@ object PhotoStore {
     fun overwrite(ctx: Context, uri: Uri, base: Bitmap, s: StampSettings, d: StampData, texts: List<CustomText>): Boolean {
         val out = render(base, s, d, texts)
         return try {
-            ctx.contentResolver.openOutputStream(uri, "wt")?.use { out.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+            ctx.contentResolver.openOutputStream(uri, "wt")?.use { out.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, it) }
             writeExif(ctx, uri, d)
             true
         } catch (e: Exception) {

@@ -55,6 +55,8 @@ class SettingsActivity : AppCompatActivity() {
         positions.forEachIndexed { i, v -> v.setOnClickListener { s.position = i; changed() } }
         sizes.forEachIndexed { i, v -> v.setOnClickListener { s.size = i; changed() } }
         colors.forEachIndexed { i, v -> v.setOnClickListener { s.color = colorValues[i]; changed() } }
+        findViewById<View>(R.id.camSystem).setOnClickListener { s.useSystemCamera = true; changed() }
+        findViewById<View>(R.id.camApp).setOnClickListener { s.useSystemCamera = false; changed() }
         fmt24.setOnClickListener { s.use24h = true; changed() }
         fmt12.setOnClickListener { s.use24h = false; changed() }
 
@@ -99,6 +101,12 @@ class SettingsActivity : AppCompatActivity() {
         positions.forEachIndexed { i, v -> Ui.seg(v, s.position == i) }
         sizes.forEachIndexed { i, v -> Ui.seg(v, s.size == i) }
         colors.forEachIndexed { i, v -> Ui.swatch(v, colorValues[i], s.color == colorValues[i]) }
+        Ui.seg(findViewById(R.id.camSystem), s.useSystemCamera)
+        Ui.seg(findViewById(R.id.camApp), !s.useSystemCamera)
+        findViewById<TextView>(R.id.camHint).text = if (s.useSystemCamera)
+            "تنفتح كاميرا موبايلك الأساسية بكل معالجتها (HDR والليلي)، وبعد التصوير ينطبع الختم. أعلى جودة."
+        else
+            "التصوير من داخل التطبيق، وتشوف الختم مباشرة على الشاشة قبل التصوير."
         Ui.seg(fmt24, s.use24h)
         Ui.seg(fmt12, !s.use24h)
         sample.settings = s.copy()

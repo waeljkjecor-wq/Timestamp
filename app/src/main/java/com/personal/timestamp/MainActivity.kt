@@ -2,9 +2,11 @@ package com.personal.timestamp
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.location.Geocoder
 import android.location.Location
@@ -20,6 +22,7 @@ import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.AspectRatio
 import androidx.camera.core.Camera
@@ -28,22 +31,30 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.extensions.ExtensionMode
+import androidx.camera.extensions.ExtensionsManager
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.location.LocationListenerCompat
+import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import java.io.FileOutputStream
+import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val REQ_PERMS = 10
+        private const val STATE_PENDING = "pending_system_file"
+        private const val MAX_PIXELS = 30_000_000L
         private val PERMS = arrayOf(
             Manifest.permission.CAMERA,
             Manifest.permission.ACCESS_FINE_LOCATION,
@@ -58,15 +69,21 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnShutter: ImageButton
     private lateinit var thumb: ImageView
     private lateinit var permPanel: View
+    private lateinit var zoomRow: View
     private lateinit var zoom1: TextView
     private lateinit var zoom2: TextView
+    private lateinit var modeSystem: TextView
+    private lateinit var modeApp: TextView
 
     private var provider: ProcessCameraProvider? = null
+    private var extensionsManager: ExtensionsManager? = null
     private var imageCapture: ImageCapture? = null
     private var camera: Camera? = null
     private var lensBack = true
     private var flashOn = false
     private var cameraStarted = false
+    private var useSystemCamera = true
+    private var pendingSystemFile: String? = null
 
     private val cameraExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val bgExecutor: ExecutorService = Executors.newSingleThreadExecutor()
@@ -80,6 +97,10 @@ class MainActivity : AppCompatActivity() {
 
     private val locationListener = LocationListenerCompat { onLocation(it) }
 
+    private val takeSystemPicture = registerForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        onSystemPhoto(ok)
+    }
+
     private val ticker = object : Runnable {
         override fun run() {
             overlay.data = currentData()
@@ -91,6 +112,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        pendingSystemFile = savedInstanceState?.getString(STATE_PENDING)
 
         previewView = findViewById(R.id.previewView)
         overlay = findViewById(R.id.overlay)
@@ -99,8 +121,11 @@ class MainActivity : AppCompatActivity() {
         btnShutter = findViewById(R.id.btnShutter)
         thumb = findViewById(R.id.thumb)
         permPanel = findViewById(R.id.permPanel)
+        zoomRow = findViewById(R.id.zoomRow)
         zoom1 = findViewById(R.id.zoom1)
         zoom2 = findViewById(R.id.zoom2)
+        modeSystem = findViewById(R.id.modeSystem)
+        modeApp = findViewById(R.id.modeApp)
 
         previewView.scaleType = PreviewView.ScaleType.FIT_CENTER
         overlay.live = true
@@ -119,12 +144,16 @@ class MainActivity : AppCompatActivity() {
             lensBack = !lensBack
             bindCamera()
         }
-        btnShutter.setOnClickListener { capture() }
+        btnShutter.setOnClickListener {
+            if (useSystemCamera) captureWithSystemCamera() else captureInApp()
+        }
         thumb.setOnClickListener { startActivity(Intent(this, GalleryActivity::class.java)) }
         zoom1.setOnClickListener { setZoom(1f) }
         zoom2.setOnClickListener { setZoom(2f) }
         Ui.seg(zoom1, true)
         Ui.seg(zoom2, false)
+        modeSystem.setOnClickListener { setMode(true) }
+        modeApp.setOnClickListener { setMode(false) }
         findViewById<View>(R.id.btnAllow).setOnClickListener {
             ActivityCompat.requestPermissions(this, PERMS, REQ_PERMS)
         }
@@ -145,9 +174,17 @@ class MainActivity : AppCompatActivity() {
         if (hasCamera()) onPermissionsReady() else permPanel.visibility = View.VISIBLE
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(STATE_PENDING, pendingSystemFile)
+    }
+
     override fun onResume() {
         super.onResume()
-        overlay.settings = Prefs.load(this)
+        val s = Prefs.load(this)
+        overlay.settings = s
+        useSystemCamera = s.useSystemCamera
+        updateModeUi()
         handler.post(ticker)
         orientationListener?.enable()
         if (hasLocation()) startLocation()
@@ -166,6 +203,8 @@ class MainActivity : AppCompatActivity() {
         cameraExecutor.shutdown()
         bgExecutor.shutdown()
     }
+
+    // ---------- permissions ----------
 
     private fun hasCamera() =
         ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
@@ -192,11 +231,42 @@ class MainActivity : AppCompatActivity() {
             cameraStarted = true
             val future = ProcessCameraProvider.getInstance(this)
             future.addListener({
-                provider = future.get()
-                bindCamera()
+                val p = future.get()
+                provider = p
+                val extFuture = ExtensionsManager.getInstanceAsync(this, p)
+                extFuture.addListener({
+                    extensionsManager = try { extFuture.get() } catch (e: Exception) { null }
+                    bindCamera()
+                }, ContextCompat.getMainExecutor(this))
             }, ContextCompat.getMainExecutor(this))
         }
     }
+
+    // ---------- mode ----------
+
+    private fun setMode(system: Boolean) {
+        useSystemCamera = system
+        val s = Prefs.load(this)
+        s.useSystemCamera = system
+        Prefs.save(this, s)
+        updateModeUi()
+        Toast.makeText(
+            this,
+            if (system) "التصوير بكاميرا الهاتف — أعلى جودة" else "التصوير من داخل التطبيق",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun updateModeUi() {
+        Ui.seg(modeSystem, useSystemCamera)
+        Ui.seg(modeApp, !useSystemCamera)
+        val appOnly = if (useSystemCamera) View.GONE else View.VISIBLE
+        zoomRow.visibility = appOnly
+        btnFlash.visibility = if (useSystemCamera) View.INVISIBLE else View.VISIBLE
+        findViewById<View>(R.id.btnFlip).visibility = if (useSystemCamera) View.INVISIBLE else View.VISIBLE
+    }
+
+    // ---------- in-app camera ----------
 
     @Suppress("DEPRECATION")
     private fun bindCamera() {
@@ -207,19 +277,39 @@ class MainActivity : AppCompatActivity() {
             .also { it.setSurfaceProvider(previewView.surfaceProvider) }
         val capture = ImageCapture.Builder()
             .setTargetAspectRatio(AspectRatio.RATIO_4_3)
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+            .setJpegQuality(100)
             .setFlashMode(if (flashOn) ImageCapture.FLASH_MODE_ON else ImageCapture.FLASH_MODE_OFF)
             .build()
         imageCapture = capture
-        val selector = if (lensBack) CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA
+
+        val base = if (lensBack) CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA
+        // Use the phone maker's own processing (Auto / HDR) when the phone offers it.
+        var selector = base
+        val em = extensionsManager
+        if (em != null) {
+            for (mode in intArrayOf(ExtensionMode.AUTO, ExtensionMode.HDR)) {
+                val available = try { em.isExtensionAvailable(base, mode) } catch (e: Exception) { false }
+                if (available) {
+                    selector = em.getExtensionEnabledCameraSelector(base, mode)
+                    break
+                }
+            }
+        }
+
         try {
             p.unbindAll()
             camera = p.bindToLifecycle(this, selector, preview, capture)
-            Ui.seg(zoom1, true)
-            Ui.seg(zoom2, false)
         } catch (e: Exception) {
-            Toast.makeText(this, "تعذّر تشغيل الكاميرا", Toast.LENGTH_LONG).show()
+            try {
+                p.unbindAll()
+                camera = p.bindToLifecycle(this, base, preview, capture)
+            } catch (e2: Exception) {
+                Toast.makeText(this, "تعذّر تشغيل الكاميرا", Toast.LENGTH_LONG).show()
+            }
         }
+        Ui.seg(zoom1, true)
+        Ui.seg(zoom2, false)
     }
 
     private fun setZoom(ratio: Float) {
@@ -227,6 +317,165 @@ class MainActivity : AppCompatActivity() {
         Ui.seg(zoom1, ratio == 1f)
         Ui.seg(zoom2, ratio == 2f)
     }
+
+    private fun captureInApp() {
+        val ic = imageCapture ?: return
+        btnShutter.isEnabled = false
+        val data = currentData()
+        val settings = Prefs.load(this)
+        ic.takePicture(cameraExecutor, object : ImageCapture.OnImageCapturedCallback() {
+            override fun onCaptureSuccess(image: ImageProxy) {
+                val shot: Pair<Bitmap, Int>? = try {
+                    Pair(image.toBitmap(), image.imageInfo.rotationDegrees)
+                } catch (e: Throwable) {
+                    null
+                } finally {
+                    image.close()
+                }
+                if (shot == null) {
+                    failed()
+                    return
+                }
+                try {
+                    finishCapture(rotate(shot.first, shot.second), data, settings)
+                } catch (e: Throwable) {
+                    failed()
+                }
+            }
+
+            override fun onError(exception: ImageCaptureException) {
+                runOnUiThread {
+                    btnShutter.isEnabled = true
+                    Toast.makeText(this@MainActivity, "فشل التصوير، حاول مرة ثانية", Toast.LENGTH_SHORT).show()
+                }
+            }
+        })
+    }
+
+    // ---------- phone's own camera ----------
+
+    private fun captureWithSystemCamera() {
+        cleanCache()
+        val file = File(cacheDir, "sys_${System.currentTimeMillis()}.jpg")
+        pendingSystemFile = file.absolutePath
+        val uri = FileProvider.getUriForFile(this, "$packageName.files", file)
+        try {
+            takeSystemPicture.launch(uri)
+        } catch (e: ActivityNotFoundException) {
+            pendingSystemFile = null
+            Toast.makeText(this, "ما لگيت تطبيق كاميرا، راح نصوّر من داخل التطبيق", Toast.LENGTH_LONG).show()
+            setMode(false)
+            captureInApp()
+        }
+    }
+
+    private fun onSystemPhoto(ok: Boolean) {
+        val path = pendingSystemFile
+        pendingSystemFile = null
+        val file = path?.let { File(it) }
+        if (!ok || file == null || !file.exists() || file.length() == 0L) {
+            file?.delete()
+            return
+        }
+        btnShutter.isEnabled = false
+        val live = currentData()
+        val settings = Prefs.load(this)
+        bgExecutor.execute {
+            try {
+                val exif = ExifInterface(file.absolutePath)
+                val rotation = exif.rotationDegrees
+
+                // Time: when the photo was really taken (from the photo itself), else now.
+                val shotTime = parseExifTime(exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL))
+                    ?.takeIf { abs(it - live.timeMillis) < 15 * 60_000L }
+                    ?: live.timeMillis
+
+                // Location: ours; if we have none yet, the one the camera wrote into the photo.
+                val exifLatLong = exif.latLong
+                val data = if (live.lat == null && exifLatLong != null) {
+                    live.copy(timeMillis = shotTime, lat = exifLatLong[0], lon = exifLatLong[1])
+                } else {
+                    live.copy(timeMillis = shotTime)
+                }
+
+                val bmp = decodeFull(file.absolutePath) ?: throw IllegalStateException("decode")
+                finishCapture(rotate(bmp, rotation), data, settings)
+            } catch (e: Throwable) {
+                failed()
+            } finally {
+                file.delete()
+            }
+        }
+    }
+
+    private fun parseExifTime(value: String?): Long? {
+        if (value.isNullOrBlank()) return null
+        return try {
+            SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).parse(value.trim())?.time
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** Full size, but halves very large photos (e.g. 50/108 MP mode) so the phone doesn't run out of memory. */
+    private fun decodeFull(path: String): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        var sample = 1
+        while (bounds.outWidth.toLong() * bounds.outHeight / (sample.toLong() * sample) > MAX_PIXELS) sample *= 2
+        return BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = sample })
+    }
+
+    // ---------- shared ----------
+
+    private fun rotate(bmp: Bitmap, degrees: Int): Bitmap {
+        if (degrees == 0) return bmp
+        val m = Matrix().apply { postRotate(degrees.toFloat()) }
+        val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        if (rotated != bmp) bmp.recycle()
+        return rotated
+    }
+
+    /** Runs on a background thread: keeps an unstamped copy, saves the stamped photo, opens the preview. */
+    private fun finishCapture(bmp: Bitmap, data: StampData, settings: StampSettings) {
+        try {
+            cleanCache()
+            val raw = File(cacheDir, "raw_${data.timeMillis}.jpg")
+            FileOutputStream(raw).use { bmp.compress(Bitmap.CompressFormat.JPEG, 98, it) }
+            val uri = PhotoStore.save(this, bmp, settings, data, emptyList())
+            bmp.recycle()
+            runOnUiThread {
+                btnShutter.isEnabled = true
+                if (uri == null) {
+                    Toast.makeText(this, "تعذّر حفظ الصورة", Toast.LENGTH_LONG).show()
+                } else {
+                    startActivity(
+                        Intent(this, PreviewActivity::class.java)
+                            .putExtra(PreviewActivity.EXTRA_URI, uri.toString())
+                            .putExtra(PreviewActivity.EXTRA_RAW, raw.absolutePath)
+                            .putExtra(PreviewActivity.EXTRA_DATA, data)
+                    )
+                }
+            }
+        } catch (e: Throwable) {
+            failed()
+        }
+    }
+
+    private fun failed() {
+        runOnUiThread {
+            btnShutter.isEnabled = true
+            Toast.makeText(this, "تعذّر حفظ الصورة", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    /** Keeps only the newest unstamped originals (used for adding text later). */
+    private fun cleanCache() {
+        val files = cacheDir.listFiles { f -> f.name.startsWith("raw_") }?.sortedByDescending { it.lastModified() } ?: return
+        files.drop(15).forEach { it.delete() }
+    }
+
+    // ---------- location ----------
 
     @SuppressLint("MissingPermission")
     private fun startLocation() {
@@ -291,64 +540,6 @@ class MainActivity : AppCompatActivity() {
             accuracy = l?.accuracy,
             address = address
         )
-    }
-
-    private fun capture() {
-        val ic = imageCapture ?: return
-        btnShutter.isEnabled = false
-        val data = currentData()
-        val settings = Prefs.load(this)
-        ic.takePicture(cameraExecutor, object : ImageCapture.OnImageCapturedCallback() {
-            override fun onCaptureSuccess(image: ImageProxy) {
-                val rotation = image.imageInfo.rotationDegrees
-                var bmp: Bitmap = image.toBitmap()
-                image.close()
-                try {
-                    if (rotation != 0) {
-                        val m = Matrix().apply { postRotate(rotation.toFloat()) }
-                        val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
-                        if (rotated != bmp) bmp.recycle()
-                        bmp = rotated
-                    }
-                    cleanCache()
-                    val raw = File(cacheDir, "raw_${data.timeMillis}.jpg")
-                    FileOutputStream(raw).use { bmp.compress(Bitmap.CompressFormat.JPEG, 95, it) }
-                    val uri = PhotoStore.save(this@MainActivity, bmp, settings, data, emptyList())
-                    bmp.recycle()
-                    runOnUiThread {
-                        btnShutter.isEnabled = true
-                        if (uri == null) {
-                            Toast.makeText(this@MainActivity, "تعذّر حفظ الصورة", Toast.LENGTH_LONG).show()
-                        } else {
-                            startActivity(
-                                Intent(this@MainActivity, PreviewActivity::class.java)
-                                    .putExtra(PreviewActivity.EXTRA_URI, uri.toString())
-                                    .putExtra(PreviewActivity.EXTRA_RAW, raw.absolutePath)
-                                    .putExtra(PreviewActivity.EXTRA_DATA, data)
-                            )
-                        }
-                    }
-                } catch (e: Throwable) {
-                    runOnUiThread {
-                        btnShutter.isEnabled = true
-                        Toast.makeText(this@MainActivity, "تعذّر حفظ الصورة", Toast.LENGTH_LONG).show()
-                    }
-                }
-            }
-
-            override fun onError(exception: ImageCaptureException) {
-                runOnUiThread {
-                    btnShutter.isEnabled = true
-                    Toast.makeText(this@MainActivity, "فشل التصوير، حاول مرة ثانية", Toast.LENGTH_SHORT).show()
-                }
-            }
-        })
-    }
-
-    /** Keeps only the newest unstamped originals (used for adding text later). */
-    private fun cleanCache() {
-        val files = cacheDir.listFiles { f -> f.name.startsWith("raw_") }?.sortedByDescending { it.lastModified() } ?: return
-        files.drop(15).forEach { it.delete() }
     }
 
     private fun loadLastThumb() {
