@@ -54,6 +54,7 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val REQ_PERMS = 10
         private const val STATE_PENDING = "pending_system_file"
+        const val EXTRA_LAUNCH_CAMERA = "launch_camera"
         private const val MAX_PIXELS = 30_000_000L
         private val PERMS = arrayOf(
             Manifest.permission.CAMERA,
@@ -90,8 +91,10 @@ class MainActivity : AppCompatActivity() {
     private val handler = Handler(Looper.getMainLooper())
 
     private var locationManager: LocationManager? = null
+    @Volatile
     private var lastLocation: Location? = null
     private var lastGeoLocation: Location? = null
+    @Volatile
     private var address: String? = null
     private var orientationListener: OrientationEventListener? = null
 
@@ -171,7 +174,22 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        if (hasCamera()) onPermissionsReady() else permPanel.visibility = View.VISIBLE
+        useSystemCamera = Prefs.load(this).useSystemCamera
+        if (hasCamera()) {
+            onPermissionsReady()
+            // Phone-camera mode: open the camera straight away, no extra screen.
+            if (savedInstanceState == null && useSystemCamera) handler.post { captureWithSystemCamera() }
+        } else {
+            permPanel.visibility = View.VISIBLE
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_LAUNCH_CAMERA, false) && hasCamera()) {
+            if (Prefs.load(this).useSystemCamera) handler.post { captureWithSystemCamera() }
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -185,6 +203,14 @@ class MainActivity : AppCompatActivity() {
         overlay.settings = s
         useSystemCamera = s.useSystemCamera
         updateModeUi()
+        if (hasCamera()) {
+            if (!useSystemCamera && imageCapture == null) startInAppCamera()
+            if (useSystemCamera && imageCapture != null) {
+                provider?.unbindAll()
+                camera = null
+                imageCapture = null
+            }
+        }
         handler.post(ticker)
         orientationListener?.enable()
         if (hasLocation()) startLocation()
@@ -195,7 +221,8 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
         handler.removeCallbacks(ticker)
         orientationListener?.disable()
-        locationManager?.removeUpdates(locationListener)
+        // While the phone camera is open, keep listening so the photo gets a fresh location.
+        if (pendingSystemFile == null) locationManager?.removeUpdates(locationListener)
     }
 
     override fun onDestroy() {
@@ -219,6 +246,7 @@ class MainActivity : AppCompatActivity() {
         if (hasCamera()) {
             onPermissionsReady()
             if (hasLocation()) startLocation()
+            if (useSystemCamera) handler.post { captureWithSystemCamera() }
         } else {
             Toast.makeText(this, "التطبيق يحتاج إذن الكاميرا حتى يشتغل", Toast.LENGTH_LONG).show()
         }
@@ -227,6 +255,11 @@ class MainActivity : AppCompatActivity() {
     private fun onPermissionsReady() {
         permPanel.visibility = View.GONE
         if (!hasLocation()) gpsChip.text = "الموقع غير مسموح"
+        if (!useSystemCamera) startInAppCamera()
+    }
+
+    /** CameraX is only started when the in-app camera is used. */
+    private fun startInAppCamera() {
         if (!cameraStarted) {
             cameraStarted = true
             val future = ProcessCameraProvider.getInstance(this)
@@ -239,6 +272,8 @@ class MainActivity : AppCompatActivity() {
                     bindCamera()
                 }, ContextCompat.getMainExecutor(this))
             }, ContextCompat.getMainExecutor(this))
+        } else {
+            bindCamera()
         }
     }
 
@@ -250,6 +285,13 @@ class MainActivity : AppCompatActivity() {
         s.useSystemCamera = system
         Prefs.save(this, s)
         updateModeUi()
+        if (system) {
+            provider?.unbindAll()
+            camera = null
+            imageCapture = null
+        } else if (hasCamera()) {
+            startInAppCamera()
+        }
         Toast.makeText(
             this,
             if (system) "التصوير بكاميرا الهاتف — أعلى جودة" else "التصوير من داخل التطبيق",
@@ -264,6 +306,8 @@ class MainActivity : AppCompatActivity() {
         zoomRow.visibility = appOnly
         btnFlash.visibility = if (useSystemCamera) View.INVISIBLE else View.VISIBLE
         findViewById<View>(R.id.btnFlip).visibility = if (useSystemCamera) View.INVISIBLE else View.VISIBLE
+        previewView.visibility = if (useSystemCamera) View.INVISIBLE else View.VISIBLE
+        findViewById<View>(R.id.systemHint).visibility = if (useSystemCamera) View.VISIBLE else View.GONE
     }
 
     // ---------- in-app camera ----------
@@ -378,10 +422,20 @@ class MainActivity : AppCompatActivity() {
             return
         }
         btnShutter.isEnabled = false
-        val live = currentData()
         val settings = Prefs.load(this)
-        bgExecutor.execute {
+        val canLocate = hasLocation()
+        // Runs on the camera thread so the address lookup (bgExecutor) can still finish meanwhile.
+        cameraExecutor.execute {
             try {
+                // If the location or the address isn't ready yet, give it up to 3 seconds.
+                var waited = 0
+                while (canLocate && waited < 3000 &&
+                    (lastLocation == null || (settings.showAddress && address == null))
+                ) {
+                    Thread.sleep(250)
+                    waited += 250
+                }
+                val live = currentData()
                 val exif = ExifInterface(file.absolutePath)
                 val rotation = exif.rotationDegrees
 

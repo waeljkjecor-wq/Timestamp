@@ -101,7 +101,15 @@ class PreviewActivity : AppCompatActivity() {
         refresh()
 
         findViewById<View>(R.id.btnBack).setOnClickListener { onBackPressedCompat() }
-        findViewById<View>(R.id.btnNew).setOnClickListener { finish() }
+        findViewById<View>(R.id.btnNew).setOnClickListener {
+            // Straight back to the camera for the next shot.
+            startActivity(
+                Intent(this, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    .putExtra(MainActivity.EXTRA_LAUNCH_CAMERA, true)
+            )
+            finish()
+        }
         findViewById<View>(R.id.btnShare).setOnClickListener { share() }
         findViewById<View>(R.id.btnDelete).setOnClickListener { confirmDelete() }
         findViewById<View>(R.id.btnText).setOnClickListener { openEditor() }
